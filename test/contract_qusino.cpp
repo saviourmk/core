@@ -13,6 +13,8 @@ const id QUSINO_testUser2 = ID(_U, _S, _E, _R, _B, _A, _B, _C, _D, _E, _F, _G, _
 const id QUSINO_testUser3 = ID(_U, _S, _E, _R, _C, _A, _B, _C, _D, _E, _F, _G, _H, _I, _J, _K, _L, _M, _N, _O, _P, _Q, _R, _S, _T, _U, _V, _W, _X, _Y, _Z, _A, _B, _C, _D, _E, _F, _G, _H, _I, _J, _K, _L, _M, _N, _O, _P, _Q, _R, _S, _T, _U, _V, _W, _X, _Y);
 const id QUSINO_QSTIssuer = ID(_Q, _M, _H, _J, _N, _L, _M, _Q, _R, _I, _B, _I, _R, _E, _F, _I, _W, _V, _K, _Y, _Q, _E, _L, _B, _F, _A, _R, _B, _T, _D, _N, _Y, _K, _I, _O, _B, _O, _F, _F, _Y, _F, _G, _J, _Y, _Z, _S, _X, _J, _B, _V, _G, _B, _S, _U, _Q, _G);
 
+Array<uint8, 64> createURI(const char* str);
+
 class QUSINOChecker : public QUSINO
 {
 public:
@@ -265,15 +267,83 @@ public:
         return output;
     }
 
-    QUSINO::coinFlip_output coinFlip(const id& user, uint8 guess, uint8 assetType, uint64 amount, sint64 invocationReward = 0)
+    QUSINO::coinFlip_output coinFlip(const id& user, uint8 guess, uint8 assetType, uint64 amount, sint64 invocationReward = 0, uint32 operatorId = QUSINO_OPERATOR_ID_QUSINO)
     {
         QUSINO::coinFlip_input input;
         input.guess = guess;
         input.assetType = assetType;
         input.amount = amount;
+        input.operatorId = operatorId;
         QUSINO::coinFlip_output output;
         invokeUserProcedure(QUSINO_CONTRACT_INDEX, 10, input, output, user, invocationReward);
         return output;
+    }
+
+    QUSINO::registerOperator_output registerOperator(const id& op, const id& feeRecipient, const Array<uint8, 64>& metadataURI, sint64 invocationReward = 0)
+    {
+        // A zero-balance identity can't send a transaction, so give it 1 Qu first.
+        if (getBalance(op) == 0)
+        {
+            increaseEnergy(op, 1);
+        }
+        QUSINO::registerOperator_input input;
+        input.feeRecipient = feeRecipient;
+        copyMemory(input.metadataURI, metadataURI);
+        QUSINO::registerOperator_output output;
+        invokeUserProcedure(QUSINO_CONTRACT_INDEX, 11, input, output, op, invocationReward);
+        return output;
+    }
+
+    QUSINO::depositOperatorBankroll_output depositOperatorBankroll(const id& op, sint64 amount)
+    {
+        QUSINO::depositOperatorBankroll_input input;
+        QUSINO::depositOperatorBankroll_output output;
+        invokeUserProcedure(QUSINO_CONTRACT_INDEX, 12, input, output, op, amount);
+        return output;
+    }
+
+    QUSINO::withdrawOperatorBankroll_output withdrawOperatorBankroll(const id& op, uint64 amount)
+    {
+        QUSINO::withdrawOperatorBankroll_input input;
+        input.amount = amount;
+        QUSINO::withdrawOperatorBankroll_output output;
+        invokeUserProcedure(QUSINO_CONTRACT_INDEX, 13, input, output, op, 0);
+        return output;
+    }
+
+    QUSINO::getOperatorInfo_output getOperatorInfo(uint32 operatorId)
+    {
+        QUSINO::getOperatorInfo_input input;
+        input.operatorId = operatorId;
+        QUSINO::getOperatorInfo_output output;
+        callFunction(QUSINO_CONTRACT_INDEX, 8, input, output);
+        return output;
+    }
+
+    QUSINO::getOperatorIdByOwner_output getOperatorIdByOwner(const id& owner)
+    {
+        QUSINO::getOperatorIdByOwner_input input;
+        input.owner = owner;
+        QUSINO::getOperatorIdByOwner_output output;
+        callFunction(QUSINO_CONTRACT_INDEX, 9, input, output);
+        return output;
+    }
+
+    // Registers `owner` as an operator and returns the operatorId it was given.
+    uint32 newOperator(const id& owner, const char* uri = "skin")
+    {
+        QUSINO::registerOperator_output out = registerOperator(owner, NULL_ID, createURI(uri));
+        EXPECT_EQ(out.returnCode, QUSINO_SUCCESS);
+        return out.operatorId;
+    }
+
+    // Primes the Coin Flip RNG pool (the entropy fee comes out of bonusAmount).
+    void primeCoinFlip(uint64 extraBonus = 0)
+    {
+        fundBonusAmount(QUSINO_RNG_ENTROPY_FEE + extraBonus);
+        increaseEnergy(QUSINO_testUser1, 1);
+        seedRandomEntropy(0xA11CE);
+        ASSERT_EQ(refillRandomBank(QUSINO_testUser1).returnCode, QUSINO_SUCCESS);
     }
 
     QUSINO::getRandomBankStatus_output getRandomBankStatus()
@@ -2253,4 +2323,283 @@ TEST(ContractQUSINO, END_EPOCH_PrunesExpiredDailyClaimEntriesAndKeepsRecentOnes)
     // The pruned user is simply "never claimed" again and may claim; the recent one still can't.
     EXPECT_TRUE(QUSINO.getDailyClaimStatus(oldClaimer).canClaimNow);
     EXPECT_FALSE(QUSINO.getDailyClaimStatus(recentClaimer).canClaimNow);
+}
+
+
+// ---------------------------------------------------------------------------
+// Operators: numbered operatorIds, Qusino is operator 0, operator bankrolls
+// ---------------------------------------------------------------------------
+
+const id QUSINO_testOperator1 = ID(_O, _P, _E, _R, _A, _A, _B, _C, _D, _E, _F, _G, _H, _I, _J, _K, _L, _M, _N, _O, _P, _Q, _R, _S, _T, _U, _V, _W, _X, _Y, _Z, _A, _B, _C, _D, _E, _F, _G, _H, _I, _J, _K, _L, _M, _N, _O, _P, _Q, _R, _S, _T, _U, _V, _W, _X, _Y);
+const id QUSINO_testOperator2 = ID(_O, _P, _E, _R, _B, _A, _B, _C, _D, _E, _F, _G, _H, _I, _J, _K, _L, _M, _N, _O, _P, _Q, _R, _S, _T, _U, _V, _W, _X, _Y, _Z, _A, _B, _C, _D, _E, _F, _G, _H, _I, _J, _K, _L, _M, _N, _O, _P, _Q, _R, _S, _T, _U, _V, _W, _X, _Y);
+
+TEST(ContractQUSINO, getOperatorInfo_QusinoIsBuiltInOperatorZero)
+{
+    ContractTestingQUSINO QUSINO;
+    QUSINO.fundBonusAmount(12345);
+
+    auto info = QUSINO.getOperatorInfo(QUSINO_OPERATOR_ID_QUSINO);
+    EXPECT_TRUE(info.registered);
+    EXPECT_EQ(info.info.owner, NULL_ID);
+    EXPECT_EQ(info.info.feeRecipient, reinterpret_cast<QUSINO::StateData*>(contractStates[QUSINO_CONTRACT_INDEX])->treasuryAddress);
+    // Qusino's bankroll is the official pool.
+    EXPECT_EQ(info.info.bankroll, QUSINO.getSCInfo().bonusAmount);
+
+    EXPECT_FALSE(QUSINO.getOperatorInfo(1).registered);
+}
+
+TEST(ContractQUSINO, registerOperator_HandsOutIdsFromOne)
+{
+    ContractTestingQUSINO QUSINO;
+    increaseEnergy(QUSINO_testOperator1, 500);
+
+    auto out = QUSINO.registerOperator(QUSINO_testOperator1, QUSINO_testUser3, createURI("https://skin-one.example"), 500);
+    EXPECT_EQ(out.returnCode, QUSINO_SUCCESS);
+    EXPECT_EQ(out.operatorId, 1u);
+    // No registration fee yet, so the attached Qu comes back.
+    EXPECT_EQ(getBalance(QUSINO_testOperator1), 500);
+
+    auto info = QUSINO.getOperatorInfo(1);
+    EXPECT_TRUE(info.registered);
+    EXPECT_EQ(info.info.owner, QUSINO_testOperator1);
+    EXPECT_EQ(info.info.feeRecipient, QUSINO_testUser3);
+    EXPECT_EQ(info.info.bankroll, 0u);
+    EXPECT_EQ(info.info.registeredEpoch, (uint32)system.epoch);
+    EXPECT_EQ(info.info.metadataURI.get(0), (uint8)'h');
+
+    EXPECT_EQ(QUSINO.newOperator(QUSINO_testOperator2), 2u);
+
+    auto lookup = QUSINO.getOperatorIdByOwner(QUSINO_testOperator2);
+    EXPECT_TRUE(lookup.registered);
+    EXPECT_EQ(lookup.operatorId, 2u);
+    EXPECT_FALSE(QUSINO.getOperatorIdByOwner(QUSINO_testUser1).registered);
+}
+
+TEST(ContractQUSINO, registerOperator_NullFeeRecipientDefaultsToOwner)
+{
+    ContractTestingQUSINO QUSINO;
+    uint32 opId = QUSINO.newOperator(QUSINO_testOperator1);
+    EXPECT_EQ(QUSINO.getOperatorInfo(opId).info.feeRecipient, QUSINO_testOperator1);
+}
+
+TEST(ContractQUSINO, registerOperator_SecondCallKeepsIdAndBankroll)
+{
+    ContractTestingQUSINO QUSINO;
+    uint32 opId = QUSINO.newOperator(QUSINO_testOperator1, "old");
+    increaseEnergy(QUSINO_testOperator1, 7000);
+    ASSERT_EQ(QUSINO.depositOperatorBankroll(QUSINO_testOperator1, 7000).returnCode, QUSINO_SUCCESS);
+    uint32 firstEpoch = QUSINO.getOperatorInfo(opId).info.registeredEpoch;
+
+    ++system.epoch;
+    auto again = QUSINO.registerOperator(QUSINO_testOperator1, QUSINO_testUser2, createURI("new"));
+    EXPECT_EQ(again.returnCode, QUSINO_SUCCESS);
+    EXPECT_EQ(again.operatorId, opId);
+
+    auto info = QUSINO.getOperatorInfo(opId).info;
+    EXPECT_EQ(info.bankroll, 7000u);
+    EXPECT_EQ(info.feeRecipient, QUSINO_testUser2);
+    EXPECT_EQ(info.metadataURI.get(0), (uint8)'n');
+    EXPECT_EQ(info.registeredEpoch, firstEpoch);
+    // No new id was used up.
+    EXPECT_EQ(QUSINO.newOperator(QUSINO_testOperator2), opId + 1);
+}
+
+TEST(ContractQUSINO, depositOperatorBankroll_UnknownOperatorIsRefunded)
+{
+    ContractTestingQUSINO QUSINO;
+    increaseEnergy(QUSINO_testOperator1, 1000);
+
+    auto out = QUSINO.depositOperatorBankroll(QUSINO_testOperator1, 1000);
+    EXPECT_EQ(out.returnCode, QUSINO_UNKNOWN_OPERATOR);
+    EXPECT_EQ(getBalance(QUSINO_testOperator1), 1000);
+    EXPECT_FALSE(QUSINO.getOperatorIdByOwner(QUSINO_testOperator1).registered);
+}
+
+TEST(ContractQUSINO, operatorBankroll_DepositAndWithdrawMoveQu)
+{
+    ContractTestingQUSINO QUSINO;
+    uint32 opId = QUSINO.newOperator(QUSINO_testOperator1);
+    increaseEnergy(QUSINO_testOperator1, 10000);
+    uint64 bonusBefore = QUSINO.getSCInfo().bonusAmount;
+
+    auto dep = QUSINO.depositOperatorBankroll(QUSINO_testOperator1, 10000);
+    EXPECT_EQ(dep.returnCode, QUSINO_SUCCESS);
+    EXPECT_EQ(dep.bankroll, 10000u);
+    EXPECT_EQ(getBalance(QUSINO_testOperator1), 1); // the 1 Qu given at registration
+    // Operator money never lands in Qusino's pool.
+    EXPECT_EQ(QUSINO.getSCInfo().bonusAmount, bonusBefore);
+
+    EXPECT_EQ(QUSINO.withdrawOperatorBankroll(QUSINO_testOperator1, 10001).returnCode, QUSINO_INSUFFICIENT_FUNDS);
+    EXPECT_EQ(QUSINO.withdrawOperatorBankroll(QUSINO_testOperator1, 0).returnCode, QUSINO_INVALID_INPUT);
+    EXPECT_EQ(QUSINO.getOperatorInfo(opId).info.bankroll, 10000u);
+
+    auto wd = QUSINO.withdrawOperatorBankroll(QUSINO_testOperator1, 4000);
+    EXPECT_EQ(wd.returnCode, QUSINO_SUCCESS);
+    EXPECT_EQ(wd.bankroll, 6000u);
+    EXPECT_EQ(getBalance(QUSINO_testOperator1), 4001);
+    EXPECT_EQ(QUSINO.getOperatorInfo(opId).info.bankroll, 6000u);
+}
+
+TEST(ContractQUSINO, withdrawOperatorBankroll_OnlyOwnBankroll)
+{
+    ContractTestingQUSINO QUSINO;
+    uint32 op1 = QUSINO.newOperator(QUSINO_testOperator1);
+    increaseEnergy(QUSINO_testOperator1, 5000);
+    ASSERT_EQ(QUSINO.depositOperatorBankroll(QUSINO_testOperator1, 5000).returnCode, QUSINO_SUCCESS);
+
+    // Someone who is not an operator cannot take anything out.
+    increaseEnergy(QUSINO_testUser2, 1);
+    EXPECT_EQ(QUSINO.withdrawOperatorBankroll(QUSINO_testUser2, 5000).returnCode, QUSINO_UNKNOWN_OPERATOR);
+    // Another operator only reaches its own (empty) bankroll.
+    QUSINO.newOperator(QUSINO_testOperator2, "other");
+    EXPECT_EQ(QUSINO.withdrawOperatorBankroll(QUSINO_testOperator2, 1).returnCode, QUSINO_INSUFFICIENT_FUNDS);
+
+    EXPECT_EQ(QUSINO.getOperatorInfo(op1).info.bankroll, 5000u);
+    EXPECT_EQ(getBalance(QUSINO_testUser2), 1);
+}
+
+TEST(ContractQUSINO, coinFlip_UnknownOperatorRejected)
+{
+    ContractTestingQUSINO QUSINO;
+    QUSINO.primeCoinFlip(1000000000ULL);
+
+    id user = QUSINO_testUser2;
+    QUSINO.giveUserQSC(user, QUSINO_COINFLIP_MIN_BET);
+    uint64 qscBefore = QUSINO.getUserAssetVolume(user).QSCAmount;
+    uint32 reserveBefore = QUSINO.getRandomBankStatus().reserveFilled;
+
+    auto out = QUSINO.coinFlip(user, 0, QUSINO_ASSET_TYPE_QSC, QUSINO_COINFLIP_MIN_BET, 0, 7);
+    EXPECT_EQ(out.returnCode, QUSINO_UNKNOWN_OPERATOR);
+    EXPECT_EQ(QUSINO.getUserAssetVolume(user).QSCAmount, qscBefore);
+    // Rejected before drawing, so no randomness is used up.
+    EXPECT_EQ(QUSINO.getRandomBankStatus().reserveFilled, reserveBefore);
+}
+
+TEST(ContractQUSINO, coinFlip_OperatorZeroIsQusinoPool)
+{
+    ContractTestingQUSINO QUSINO;
+    QUSINO.primeCoinFlip(1000000000ULL);
+    uint64 bonusBefore = QUSINO.getSCInfo().bonusAmount;
+
+    id user = QUSINO_testUser2;
+    uint64 bet = QUSINO_COINFLIP_MIN_BET;
+    QUSINO.giveUserQSC(user, bet);
+
+    auto out = QUSINO.coinFlip(user, 0, QUSINO_ASSET_TYPE_QSC, bet, 0, QUSINO_OPERATOR_ID_QUSINO);
+    ASSERT_EQ(out.returnCode, QUSINO_SUCCESS);
+    uint64 qscRedemptionValueQu = bet * QUSINO_QSC_PRICE;
+    if (out.won)
+    {
+        EXPECT_EQ(QUSINO.getSCInfo().bonusAmount, bonusBefore + qscRedemptionValueQu - out.payout * QUSINO_QSC_PRICE);
+    }
+    else
+    {
+        EXPECT_EQ(QUSINO.getSCInfo().bonusAmount, bonusBefore + qscRedemptionValueQu);
+    }
+}
+
+TEST(ContractQUSINO, coinFlip_OperatorBetGatedOnOperatorBankrollNotQusinoPool)
+{
+    ContractTestingQUSINO QUSINO;
+    // Qusino's pool is rich, the operator's book is empty.
+    QUSINO.primeCoinFlip(1000000000ULL);
+    uint32 opId = QUSINO.newOperator(QUSINO_testOperator1);
+
+    id user = QUSINO_testUser2;
+    QUSINO.giveUserQSC(user, QUSINO_COINFLIP_MIN_BET);
+    uint64 qscBefore = QUSINO.getUserAssetVolume(user).QSCAmount;
+
+    auto out = QUSINO.coinFlip(user, 0, QUSINO_ASSET_TYPE_QSC, QUSINO_COINFLIP_MIN_BET, 0, opId);
+    EXPECT_EQ(out.returnCode, QUSINO_INSUFFICIENT_BONUS_AMOUNT);
+    EXPECT_EQ(QUSINO.getUserAssetVolume(user).QSCAmount, qscBefore);
+
+    // The same bet on Qusino goes through on the official pool.
+    EXPECT_EQ(QUSINO.coinFlip(user, 0, QUSINO_ASSET_TYPE_QSC, QUSINO_COINFLIP_MIN_BET).returnCode, QUSINO_SUCCESS);
+}
+
+TEST(ContractQUSINO, coinFlip_OperatorBetSettlesOnlyAgainstOperatorBankroll)
+{
+    ContractTestingQUSINO QUSINO;
+    QUSINO.primeCoinFlip(1000000000ULL);
+    uint32 op1 = QUSINO.newOperator(QUSINO_testOperator1);
+    uint32 op2 = QUSINO.newOperator(QUSINO_testOperator2, "other");
+    increaseEnergy(QUSINO_testOperator1, 3000000);
+    increaseEnergy(QUSINO_testOperator2, 2000000);
+    ASSERT_EQ(QUSINO.depositOperatorBankroll(QUSINO_testOperator1, 3000000).returnCode, QUSINO_SUCCESS);
+    ASSERT_EQ(QUSINO.depositOperatorBankroll(QUSINO_testOperator2, 2000000).returnCode, QUSINO_SUCCESS);
+
+    uint64 bonusBefore = QUSINO.getSCInfo().bonusAmount;
+    uint64 epochRevenueBefore = QUSINO.getSCInfo().epochRevenue;
+    uint64 op2Before = QUSINO.getOperatorInfo(op2).info.bankroll;
+
+    id user = QUSINO_testUser2;
+    uint64 bet = 1000;
+    QUSINO.giveUserQSC(user, bet * 20);
+
+    uint64 qscRedemptionValueQu = bet * QUSINO_QSC_PRICE;
+    uint64 qscPayout = qscRedemptionValueQu * QUSINO_COINFLIP_PAYOUT_PERCENT / 100 / QUSINO_QSC_PRICE;
+    uint64 netDebitQu = qscPayout * QUSINO_QSC_PRICE - qscRedemptionValueQu;
+
+    uint32 wins = 0, losses = 0;
+    for (uint32 i = 0; i < 20; ++i)
+    {
+        uint64 bankrollBefore = QUSINO.getOperatorInfo(op1).info.bankroll;
+        uint64 qscBefore = QUSINO.getUserAssetVolume(user).QSCAmount;
+        QUSINO.setTick(QUSINO.getTick() + 1);
+
+        auto out = QUSINO.coinFlip(user, 0, QUSINO_ASSET_TYPE_QSC, bet, 0, op1);
+        ASSERT_EQ(out.returnCode, QUSINO_SUCCESS);
+        uint64 bankrollAfter = QUSINO.getOperatorInfo(op1).info.bankroll;
+        if (out.won)
+        {
+            ++wins;
+            EXPECT_EQ(out.payout, qscPayout);
+            EXPECT_EQ(bankrollAfter, bankrollBefore - netDebitQu);
+            EXPECT_EQ(QUSINO.getUserAssetVolume(user).QSCAmount, qscBefore - bet + qscPayout);
+        }
+        else
+        {
+            ++losses;
+            EXPECT_EQ(bankrollAfter, bankrollBefore + qscRedemptionValueQu);
+            EXPECT_EQ(QUSINO.getUserAssetVolume(user).QSCAmount, qscBefore - bet);
+        }
+    }
+    EXPECT_EQ(wins + losses, 20u);
+
+    // Nothing else moved: not Qusino's pool, not epoch revenue, not the other operator.
+    EXPECT_EQ(QUSINO.getSCInfo().bonusAmount, bonusBefore);
+    EXPECT_EQ(QUSINO.getSCInfo().epochRevenue, epochRevenueBefore);
+    EXPECT_EQ(QUSINO.getOperatorInfo(op2).info.bankroll, op2Before);
+}
+
+TEST(ContractQUSINO, coinFlip_StarBetWithOperatorDoesNotTouchBankrolls)
+{
+    ContractTestingQUSINO QUSINO;
+    QUSINO.primeCoinFlip(1000000000ULL);
+    uint32 opId = QUSINO.newOperator(QUSINO_testOperator1);
+    increaseEnergy(QUSINO_testOperator1, 50000);
+    ASSERT_EQ(QUSINO.depositOperatorBankroll(QUSINO_testOperator1, 50000).returnCode, QUSINO_SUCCESS);
+    uint64 bonusBefore = QUSINO.getSCInfo().bonusAmount;
+
+    id user = QUSINO_testUser2;
+    QUSINO.giveUserQSC(user, 1); // also gives 100 STAR
+    auto out = QUSINO.coinFlip(user, 1, QUSINO_ASSET_TYPE_STAR, 50, 0, opId);
+    EXPECT_EQ(out.returnCode, QUSINO_SUCCESS);
+
+    EXPECT_EQ(QUSINO.getOperatorInfo(opId).info.bankroll, 50000u);
+    EXPECT_EQ(QUSINO.getSCInfo().bonusAmount, bonusBefore);
+}
+
+TEST(ContractQUSINO, operatorBankroll_IsNotCapped)
+{
+    ContractTestingQUSINO QUSINO;
+    uint32 opId = QUSINO.newOperator(QUSINO_testOperator1);
+    // More than Qusino pool's cap.
+    sint64 big = (sint64)QUSINO_GAME_BANKROLL_CAP + 5000000;
+    increaseEnergy(QUSINO_testOperator1, big);
+    auto dep = QUSINO.depositOperatorBankroll(QUSINO_testOperator1, big);
+    EXPECT_EQ(dep.returnCode, QUSINO_SUCCESS);
+    EXPECT_EQ(dep.bankroll, (uint64)big);
+    EXPECT_EQ(QUSINO.getOperatorInfo(opId).info.bankroll, (uint64)big);
+    EXPECT_EQ(QUSINO.getSCInfo().epochRevenue, 0u);
 }

@@ -49,6 +49,7 @@ constexpr sint32 QUSINO_EXCEEDS_MAX_BET = 24;
 constexpr sint32 QUSINO_PROPOSER_CANNOT_VOTE = 25;
 constexpr sint32 QUSINO_DUPLICATE_GAME_URI = 26;
 constexpr sint32 QUSINO_INSUFFICIENT_QST_FOR_BETA = 27;
+constexpr sint32 QUSINO_UNKNOWN_OPERATOR = 28;
 
 constexpr uint8 QUSINO_ASSET_TYPE_QUBIC = 0;
 constexpr uint8 QUSINO_ASSET_TYPE_QSC = 1;
@@ -79,6 +80,10 @@ constexpr uint32 QUSINO_LOG_PROPOSER_CANNOT_VOTE = 20;
 constexpr uint32 QUSINO_LOG_DUPLICATE_GAME_URI = 21;
 constexpr uint32 QUSINO_LOG_INSUFFICIENT_QST_FOR_BETA = 22;
 constexpr uint32 QUSINO_LOG_NO_EMPTY_SLOT = 23;
+constexpr uint32 QUSINO_LOG_UNKNOWN_OPERATOR = 24;
+constexpr uint32 QUSINO_LOG_OPERATOR_REGISTERED = 25;
+constexpr uint32 QUSINO_LOG_OPERATOR_BANKROLL_DEPOSIT = 26;
+constexpr uint32 QUSINO_LOG_OPERATOR_BANKROLL_WITHDRAW = 27;
 
 // ---------------------------------------------------------------------------
 // Coin Flip + shared RNG "Result Bank"
@@ -132,6 +137,12 @@ constexpr uint64 QUSINO_COINFLIP_PAYOUT_PERCENT = 196ULL;                       
 // the cap (an oversized depositBonus, or a Coin Flip loss) goes to epochRevenue
 // instead (see addWithCap()).
 constexpr uint64 QUSINO_GAME_BANKROLL_CAP = 2400000000ULL;                      // 2.4B Qu
+
+// Operators run their own skins on this contract and settle QSC bets against their
+// own bankroll. registerOperator hands out operatorIds 1, 2, 3, ... Operator 0 is
+// Qusino itself: its bankroll is bonusAmount, and old clients (which send 0) land there.
+constexpr uint32 QUSINO_OPERATOR_ID_QUSINO = 0;
+constexpr uint64 QUSINO_MAX_OPERATORS = 1024;
 
 struct QUSINOLogger
 {
@@ -224,6 +235,7 @@ public:
         uint8 guess;              // 0 = heads, 1 = tails
         uint8 assetType;          // QUSINO_ASSET_TYPE_QSC or QUSINO_ASSET_TYPE_STAR -- no other type is valid
         uint64 amount;            // bet size, in units of assetType; no invocationReward is taken
+        uint32 operatorId;        // 0 = Qusino
     };
     struct coinFlip_output
     {
@@ -232,6 +244,64 @@ public:
         bit won;
         uint64 payout;             // QSC bets: QSC credited (redeem via redemptionQSCToQubic).
                                    // STAR bets: STAR minted. 0 on a loss.
+    };
+
+    struct registerOperator_input
+    {
+        id feeRecipient;               // NULL_ID = the operator itself
+        Array<uint8, 64> metadataURI;
+    };
+    struct registerOperator_output
+    {
+        sint32 returnCode;
+        uint32 operatorId;
+    };
+
+    struct depositOperatorBankroll_input
+    {
+    };
+    struct depositOperatorBankroll_output
+    {
+        sint32 returnCode;
+        uint64 bankroll;
+    };
+
+    struct withdrawOperatorBankroll_input
+    {
+        uint64 amount;                 // in Qu
+    };
+    struct withdrawOperatorBankroll_output
+    {
+        sint32 returnCode;
+        uint64 bankroll;
+    };
+
+    struct OperatorInfo
+    {
+        id owner;                      // the identity that registered and manages it
+        id feeRecipient;
+        Array<uint8, 64> metadataURI;
+        uint64 bankroll;
+        uint32 registeredEpoch;
+    };
+    struct getOperatorInfo_input
+    {
+        uint32 operatorId;
+    };
+    struct getOperatorInfo_output
+    {
+        bit registered;
+        OperatorInfo info;
+    };
+
+    struct getOperatorIdByOwner_input
+    {
+        id owner;
+    };
+    struct getOperatorIdByOwner_output
+    {
+        bit registered;
+        uint32 operatorId;
     };
 
     struct getRandomBankStatus_input
@@ -391,6 +461,11 @@ public:
         uint32 rngLastRefillTick;                                               // for rate-limiting refillRandomBank()
         bit rngBankEverFilled;                                                  // set once the first refill succeeds; lets the tick-gap
                                                                                  // check skip the very first refill
+
+        // Appended at the end so the upgrade can be a PADDING state change.
+        HashMap<uint32, OperatorInfo, QUSINO_MAX_OPERATORS> operators;
+        HashMap<id, uint32, QUSINO_MAX_OPERATORS> operatorIdByOwner;
+        uint32 lastOperatorId;
     };
 protected:
     /**************************************/
@@ -1197,7 +1272,9 @@ public:
     // Return codes: QUSINO_SUCCESS, QUSINO_INVALID_INPUT, QUSINO_WRONG_ASSET_TYPE,
     // QUSINO_INSUFFICIENT_FUNDS, QUSINO_EXCEEDS_MAX_BET, QUSINO_RNG_NOT_READY,
     // QUSINO_INSUFFICIENT_QSC / QUSINO_INSUFFICIENT_STAR,
-    // QUSINO_INSUFFICIENT_BONUS_AMOUNT.
+    // QUSINO_INSUFFICIENT_BONUS_AMOUNT, QUSINO_UNKNOWN_OPERATOR.
+    // With an operatorId other than 0 (Qusino), that operator's bankroll is used
+    // instead of bonusAmount.
     // ---------------------------------------------------------------------------
     struct CoinFlipSelectContext
     {
@@ -1228,6 +1305,9 @@ public:
         uint64 overflow;
         uint8 outcome;
         QUSINOLogger log;
+        OperatorInfo operatorInfo;
+        bit useOperator;
+        uint64 availableBankroll;
     };
     PUBLIC_PROCEDURE_WITH_LOCALS(coinFlip)
     {
@@ -1304,6 +1384,22 @@ public:
             return;
         }
 
+        locals.useOperator = 0;
+        if (input.operatorId != QUSINO_OPERATOR_ID_QUSINO)
+        {
+            if (!state.get().operators.get(input.operatorId, locals.operatorInfo))
+            {
+                output.returnCode = QUSINO_UNKNOWN_OPERATOR;
+                output.result = 0;
+                output.won = 0;
+                output.payout = 0;
+                locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_UNKNOWN_OPERATOR, 0 };
+                LOG_INFO(locals.log);
+                return;
+            }
+            locals.useOperator = 1;
+        }
+
         if (state.get().rngPoolInitialized.get(QUSINO_GAME_ID_COINFLIP) == 0)
         {
             // Bank not primed yet -- caller should trigger refillRandomBank() and retry.
@@ -1345,7 +1441,8 @@ public:
             locals.winAmount = div(smul(locals.qscRedemptionValueQu, QUSINO_COINFLIP_PAYOUT_PERCENT), 100ULL);
             locals.qscPayout = div(locals.winAmount, QUSINO_QSC_PRICE);
             locals.qscNetDebitQu = smul(locals.qscPayout, QUSINO_QSC_PRICE) - locals.qscRedemptionValueQu;
-            if (state.get().bonusAmount < locals.qscNetDebitQu)
+            locals.availableBankroll = locals.useOperator ? locals.operatorInfo.bankroll : state.get().bonusAmount;
+            if (locals.availableBankroll < locals.qscNetDebitQu)
             {
                 output.returnCode = QUSINO_INSUFFICIENT_BONUS_AMOUNT;
                 output.result = 0;
@@ -1416,18 +1513,36 @@ public:
 
                 // Net of the stake's backing (already freed by the burn above); gated
                 // above, so this direct subtraction is safe (see gate comment).
-                state.mut().bonusAmount -= locals.qscNetDebitQu;
+                if (locals.useOperator)
+                {
+                    locals.operatorInfo.bankroll -= locals.qscNetDebitQu;
+                }
+                else
+                {
+                    state.mut().bonusAmount -= locals.qscNetDebitQu;
+                }
             }
             else
             {
-                // The wager's Qu value tops up the bankroll; overflow goes to epochRevenue.
                 output.payout = 0;
-                addWithCap(state.get().bonusAmount, locals.qscRedemptionValueQu, QUSINO_GAME_BANKROLL_CAP, locals.newBonus, locals.overflow);
-                state.mut().bonusAmount = locals.newBonus;
-                if (locals.overflow > 0)
+                if (locals.useOperator)
                 {
-                    state.mut().epochRevenue = sadd(state.get().epochRevenue, locals.overflow);
+                    locals.operatorInfo.bankroll = sadd(locals.operatorInfo.bankroll, locals.qscRedemptionValueQu);
                 }
+                else
+                {
+                    // The wager's Qu value tops up the bankroll; overflow goes to epochRevenue.
+                    addWithCap(state.get().bonusAmount, locals.qscRedemptionValueQu, QUSINO_GAME_BANKROLL_CAP, locals.newBonus, locals.overflow);
+                    state.mut().bonusAmount = locals.newBonus;
+                    if (locals.overflow > 0)
+                    {
+                        state.mut().epochRevenue = sadd(state.get().epochRevenue, locals.overflow);
+                    }
+                }
+            }
+            if (locals.useOperator)
+            {
+                state.mut().operators.set(input.operatorId, locals.operatorInfo);
             }
             state.mut().userAssetVolume.set(qpi.invocator(), locals.userVolume);
         }
@@ -1455,6 +1570,161 @@ public:
         output.returnCode = QUSINO_SUCCESS;
         locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_COINFLIP_RESULT, 0 };
         LOG_INFO(locals.log);
+    }
+
+    // registerOperator: gives the caller the next operatorId (one per identity).
+    // Calling again updates feeRecipient/metadataURI and returns the same id.
+    // No fee yet, attached Qu is refunded.
+    // Return codes: QUSINO_SUCCESS, QUSINO_NO_EMPTY_SLOT.
+    struct registerOperator_locals
+    {
+        OperatorInfo info;
+        uint32 operatorId;
+        QUSINOLogger log;
+    };
+    PUBLIC_PROCEDURE_WITH_LOCALS(registerOperator)
+    {
+        if (qpi.invocationReward() > 0)
+        {
+            qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        }
+
+        if (state.get().operatorIdByOwner.get(qpi.invocator(), locals.operatorId))
+        {
+            state.get().operators.get(locals.operatorId, locals.info);
+        }
+        else
+        {
+            if (state.get().operators.population() >= QUSINO_MAX_OPERATORS)
+            {
+                output.returnCode = QUSINO_NO_EMPTY_SLOT;
+                output.operatorId = 0;
+                locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_NO_EMPTY_SLOT, 0 };
+                LOG_INFO(locals.log);
+                return;
+            }
+            state.mut().lastOperatorId = state.get().lastOperatorId + 1;
+            locals.operatorId = state.get().lastOperatorId;
+            locals.info.owner = qpi.invocator();
+            locals.info.bankroll = 0;
+            locals.info.registeredEpoch = qpi.epoch();
+            state.mut().operatorIdByOwner.set(qpi.invocator(), locals.operatorId);
+        }
+        locals.info.feeRecipient = (input.feeRecipient == NULL_ID) ? qpi.invocator() : input.feeRecipient;
+        locals.info.metadataURI = input.metadataURI;
+        state.mut().operators.set(locals.operatorId, locals.info);
+
+        output.returnCode = QUSINO_SUCCESS;
+        output.operatorId = locals.operatorId;
+        locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_OPERATOR_REGISTERED, 0 };
+        LOG_INFO(locals.log);
+    }
+
+    // depositOperatorBankroll: adds invocationReward to the caller's bankroll.
+    // Return codes: QUSINO_SUCCESS, QUSINO_UNKNOWN_OPERATOR.
+    struct depositOperatorBankroll_locals
+    {
+        OperatorInfo info;
+        uint32 operatorId;
+        QUSINOLogger log;
+    };
+    PUBLIC_PROCEDURE_WITH_LOCALS(depositOperatorBankroll)
+    {
+        if (!state.get().operatorIdByOwner.get(qpi.invocator(), locals.operatorId)
+            || !state.get().operators.get(locals.operatorId, locals.info))
+        {
+            if (qpi.invocationReward() > 0)
+            {
+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            }
+            output.returnCode = QUSINO_UNKNOWN_OPERATOR;
+            output.bankroll = 0;
+            locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_UNKNOWN_OPERATOR, 0 };
+            LOG_INFO(locals.log);
+            return;
+        }
+
+        if (qpi.invocationReward() > 0)
+        {
+            locals.info.bankroll = sadd(locals.info.bankroll, (uint64)qpi.invocationReward());
+            state.mut().operators.set(locals.operatorId, locals.info);
+        }
+        output.returnCode = QUSINO_SUCCESS;
+        output.bankroll = locals.info.bankroll;
+        locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_OPERATOR_BANKROLL_DEPOSIT, 0 };
+        LOG_INFO(locals.log);
+    }
+
+    // withdrawOperatorBankroll: sends amount Qu back to the caller.
+    // Return codes: QUSINO_SUCCESS, QUSINO_UNKNOWN_OPERATOR, QUSINO_INVALID_INPUT,
+    // QUSINO_INSUFFICIENT_FUNDS.
+    struct withdrawOperatorBankroll_locals
+    {
+        OperatorInfo info;
+        uint32 operatorId;
+        QUSINOLogger log;
+    };
+    PUBLIC_PROCEDURE_WITH_LOCALS(withdrawOperatorBankroll)
+    {
+        if (qpi.invocationReward() > 0)
+        {
+            qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        }
+
+        if (!state.get().operatorIdByOwner.get(qpi.invocator(), locals.operatorId)
+            || !state.get().operators.get(locals.operatorId, locals.info))
+        {
+            output.returnCode = QUSINO_UNKNOWN_OPERATOR;
+            output.bankroll = 0;
+            locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_UNKNOWN_OPERATOR, 0 };
+            LOG_INFO(locals.log);
+            return;
+        }
+        output.bankroll = locals.info.bankroll;
+
+        if (input.amount == 0)
+        {
+            output.returnCode = QUSINO_INVALID_INPUT;
+            locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_INVALID_INPUT, 0 };
+            LOG_INFO(locals.log);
+            return;
+        }
+        if (input.amount > locals.info.bankroll)
+        {
+            output.returnCode = QUSINO_INSUFFICIENT_FUNDS;
+            locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_INSUFFICIENT_FUNDS, 0 };
+            LOG_INFO(locals.log);
+            return;
+        }
+
+        locals.info.bankroll -= input.amount;
+        state.mut().operators.set(locals.operatorId, locals.info);
+        qpi.transfer(qpi.invocator(), (sint64)input.amount);
+
+        output.returnCode = QUSINO_SUCCESS;
+        output.bankroll = locals.info.bankroll;
+        locals.log = QUSINOLogger{ CONTRACT_INDEX, QUSINO_LOG_OPERATOR_BANKROLL_WITHDRAW, 0 };
+        LOG_INFO(locals.log);
+    }
+
+    // Operator 0 (Qusino) is built in: its bankroll is bonusAmount, fees go to treasury.
+    PUBLIC_FUNCTION(getOperatorInfo)
+    {
+        if (input.operatorId == QUSINO_OPERATOR_ID_QUSINO)
+        {
+            output.registered = 1;
+            output.info.owner = NULL_ID;
+            output.info.feeRecipient = state.get().treasuryAddress;
+            output.info.bankroll = state.get().bonusAmount;
+            output.info.registeredEpoch = 0;
+            return;
+        }
+        output.registered = state.get().operators.get(input.operatorId, output.info);
+    }
+
+    PUBLIC_FUNCTION(getOperatorIdByOwner)
+    {
+        output.registered = state.get().operatorIdByOwner.get(input.owner, output.operatorId);
     }
 
     PUBLIC_FUNCTION(getRandomBankStatus)
@@ -1668,6 +1938,8 @@ public:
         REGISTER_USER_FUNCTION(getDailyClaimStatus, 5);
         REGISTER_USER_FUNCTION(getRandomBankStatus, 6);
         REGISTER_USER_FUNCTION(getApprovedGameList, 7);
+        REGISTER_USER_FUNCTION(getOperatorInfo, 8);
+        REGISTER_USER_FUNCTION(getOperatorIdByOwner, 9);
 
         REGISTER_USER_PROCEDURE(earnSTAR, 1);
         REGISTER_USER_PROCEDURE(transferSTAROrQSC, 2);
@@ -1679,6 +1951,9 @@ public:
         REGISTER_USER_PROCEDURE(redemptionQSCToQubic, 8);
         REGISTER_USER_PROCEDURE(refillRandomBank, 9);
         REGISTER_USER_PROCEDURE(coinFlip, 10);
+        REGISTER_USER_PROCEDURE(registerOperator, 11);
+        REGISTER_USER_PROCEDURE(depositOperatorBankroll, 12);
+        REGISTER_USER_PROCEDURE(withdrawOperatorBankroll, 13);
 	}
 
 	INITIALIZE()
